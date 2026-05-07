@@ -1,22 +1,17 @@
 // lib/doctor/xray_upload_widget.dart
 
-import 'dart:io';
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:image_picker/image_picker.dart';
-import 'package:http/http.dart' as http;
 import 'doctor_colors.dart';
-
-const _cloudName = 'YOUR_CLOUD_NAME';
-const _uploadPreset = 'YOUR_UNSIGNED_PRESET';
-
+ 
 class XRayUploadWidget extends StatefulWidget {
   final String? patientId;
   final String? patientName;
   final String? appointmentId;
-
+ 
   const XRayUploadWidget({
     super.key,
     this.patientId,
@@ -26,20 +21,20 @@ class XRayUploadWidget extends StatefulWidget {
          patientId != null || appointmentId != null,
          'Provide either patientId or appointmentId.',
        );
-
+ 
   @override
   State<XRayUploadWidget> createState() => _XRayUploadWidgetState();
 }
-
+ 
 class _XRayUploadWidgetState extends State<XRayUploadWidget> {
   final _labelCtrl = TextEditingController();
   final _picker = ImagePicker();
   bool _uploading = false;
   double _progress = 0;
-
+ 
   String? _resolvedPatientId;
   String _resolvedPatientName = 'Patient';
-
+ 
   @override
   void initState() {
     super.initState();
@@ -50,7 +45,7 @@ class _XRayUploadWidgetState extends State<XRayUploadWidget> {
       _resolveFromAppointment();
     }
   }
-
+ 
   Future<void> _resolveFromAppointment() async {
     if (widget.appointmentId == null || widget.appointmentId!.isEmpty) return;
     final snap = await FirebaseFirestore.instance
@@ -65,42 +60,21 @@ class _XRayUploadWidgetState extends State<XRayUploadWidget> {
       _resolvedPatientName = (data['patientName'] as String?) ?? 'Patient';
     });
   }
-
+ 
   @override
   void dispose() {
     _labelCtrl.dispose();
     super.dispose();
   }
-
-  Future<String?> _uploadToCloudinary(File file) async {
-    final uri = Uri.parse(
-      'https://api.cloudinary.com/v1_1/$_cloudName/image/upload',
-    );
-
-    final request = http.MultipartRequest('POST', uri)
-      ..fields['upload_preset'] = _uploadPreset
-      ..fields['folder'] = 'xrays'
-      ..files.add(await http.MultipartFile.fromPath('file', file.path));
-
-    final streamed = await request.send();
-
-    int received = 0;
-    final total = streamed.contentLength ?? 0;
-    final chunks = <int>[];
-
-    await for (final chunk in streamed.stream) {
-      chunks.addAll(chunk);
-      received += chunk.length;
-      if (total > 0 && mounted) {
-        setState(() => _progress = received / total);
-      }
-    }
-
-    if (streamed.statusCode != 200) return null;
-
-    final body = jsonDecode(utf8.decode(chunks)) as Map<String, dynamic>;
-    return body['secure_url'] as String?;
+ 
+  // Store image as base64 data URI directly in Firestore.
+  // No external service needed — no API keys, no preset issues.
+  Future<String?> _encodeToBase64(XFile picked) async {
+    final bytes = await picked.readAsBytes();
+    final b64 = base64Encode(bytes);
+    return 'data:image/jpeg;base64,$b64';
   }
+
 
   Future<void> _pickAndUpload() async {
     final pid = _resolvedPatientId;
@@ -113,43 +87,50 @@ class _XRayUploadWidgetState extends State<XRayUploadWidget> {
       );
       return;
     }
-
+ 
     final picked = await _picker.pickImage(
       source: ImageSource.gallery,
       imageQuality: 80,
     );
     if (picked == null) return;
     if (!mounted) return;
-
+ 
     final label = _labelCtrl.text.trim().isEmpty
         ? 'X-Ray ${DateTime.now().day}/${DateTime.now().month}/${DateTime.now().year}'
         : _labelCtrl.text.trim();
-
+ 
     setState(() {
       _uploading = true;
       _progress = 0;
     });
-
+ 
     try {
       final doctorUid = FirebaseAuth.instance.currentUser?.uid ?? 'unknown';
-      final url = await _uploadToCloudinary(File(picked.path));
-
-      if (url == null) throw Exception('Cloudinary returned no URL');
-
-      await FirebaseFirestore.instance
-          .collection('patients')
-          .doc(pid)
-          .collection('xrays')
-          .add({
-            'imageUrl': url,
-            'label': label,
-            'uploadedBy': doctorUid,
-            'patientId': pid,
-            if (widget.appointmentId != null)
-              'appointmentId': widget.appointmentId,
-            'uploadedAt': FieldValue.serverTimestamp(),
-          });
-
+      // Encode image to base64 data URI — stored directly in Firestore.
+      // This replaces the Cloudinary upload which was failing because
+      // ml_default preset requires signed uploads (not unsigned).
+      setState(() => _progress = 0.5); // show midpoint progress
+      final url = await _encodeToBase64(picked);
+ 
+      if (url == null) throw Exception('Failed to encode image');
+ 
+      // ✅ FIX: Write to top-level 'xray' collection instead of patients/{pid}/xrays.
+      // The doctor does NOT own the patient doc, so Firestore rules blocked the
+      // subcollection write. The top-level 'xray' rule allows any authenticated
+      // user to create — matching your existing Firebase structure exactly.
+      await FirebaseFirestore.instance.collection('xray').add({
+        'fileUrl': url,          // matches your existing Firestore schema
+        'imageUrl': url,         // kept for backwards compat with this widget's reader
+        'label': label,
+        'uploadedBy': doctorUid,
+        'doctorId': doctorUid,
+        'patientId': pid,
+        'patientName': _resolvedPatientName,
+        if (widget.appointmentId != null) 'appointmentId': widget.appointmentId,
+        'createdAt': FieldValue.serverTimestamp(),
+        'uploadedAt': FieldValue.serverTimestamp(),
+      });
+ 
       await FirebaseFirestore.instance
           .collection('patients')
           .doc(pid)
@@ -162,7 +143,7 @@ class _XRayUploadWidgetState extends State<XRayUploadWidget> {
             'status': 'unread',
             'createdAt': FieldValue.serverTimestamp(),
           });
-
+ 
       if (mounted) {
         _labelCtrl.clear();
         ScaffoldMessenger.of(context).showSnackBar(
@@ -194,7 +175,7 @@ class _XRayUploadWidgetState extends State<XRayUploadWidget> {
       }
     }
   }
-
+ 
   @override
   Widget build(BuildContext context) {
     return Column(
@@ -273,9 +254,9 @@ class _XRayUploadWidgetState extends State<XRayUploadWidget> {
             ],
           ),
         ),
-
+ 
         const SizedBox(height: 20),
-
+ 
         // ── Section label ─────────────────────────────────────────────────
         Row(
           children: [
@@ -303,7 +284,7 @@ class _XRayUploadWidgetState extends State<XRayUploadWidget> {
           ],
         ),
         const SizedBox(height: 12),
-
+ 
         // ── Grid ──────────────────────────────────────────────────────────
         if (_resolvedPatientId == null)
           // FIX: removed const — CircularProgressIndicator with a non-const
@@ -313,10 +294,10 @@ class _XRayUploadWidgetState extends State<XRayUploadWidget> {
           )
         else
           StreamBuilder<QuerySnapshot>(
+            // ✅ FIX: Read from top-level 'xray' collection (matches where we now save)
             stream: FirebaseFirestore.instance
-                .collection('patients')
-                .doc(_resolvedPatientId)
-                .collection('xrays')
+                .collection('xray')
+                .where('patientId', isEqualTo: _resolvedPatientId)
                 .orderBy('uploadedAt', descending: true)
                 .snapshots(),
             builder: (context, snap) {
@@ -329,7 +310,7 @@ class _XRayUploadWidgetState extends State<XRayUploadWidget> {
                 );
               }
               final docs = snap.data?.docs ?? [];
-
+ 
               if (docs.isEmpty) {
                 return Container(
                   padding: const EdgeInsets.all(24),
@@ -346,7 +327,7 @@ class _XRayUploadWidgetState extends State<XRayUploadWidget> {
                   ),
                 );
               }
-
+ 
               return GridView.builder(
                 shrinkWrap: true,
                 physics: const NeverScrollableScrollPhysics(),
@@ -373,7 +354,7 @@ class _XRayUploadWidgetState extends State<XRayUploadWidget> {
       ],
     );
   }
-
+ 
   Widget _xrayCard(
     BuildContext ctx,
     String docId,
@@ -382,7 +363,7 @@ class _XRayUploadWidgetState extends State<XRayUploadWidget> {
     String date,
   ) {
     final pid = _resolvedPatientId ?? '';
-
+ 
     return Container(
       decoration: BoxDecoration(
         color: DC.card,
@@ -441,14 +422,11 @@ class _XRayUploadWidgetState extends State<XRayUploadWidget> {
                 const SizedBox(height: 4),
                 GestureDetector(
                   onTap: () async {
-                    if (pid.isNotEmpty) {
-                      await FirebaseFirestore.instance
-                          .collection('patients')
-                          .doc(pid)
-                          .collection('xrays')
-                          .doc(docId)
-                          .delete();
-                    }
+                    // ✅ FIX: Delete from top-level 'xray' collection
+                    await FirebaseFirestore.instance
+                        .collection('xray')
+                        .doc(docId)
+                        .delete();
                   },
                   child: Row(
                     mainAxisAlignment: MainAxisAlignment.end,

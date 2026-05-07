@@ -1,6 +1,8 @@
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
-import 'package:http/http.dart' as http;
 import 'package:printing/printing.dart';
 import '../theme/app_colors.dart';
 import '../widgets/neon_panel.dart';
@@ -136,47 +138,10 @@ class XRayViewWidget extends StatelessWidget {
  
               const SizedBox(height: 14),
  
-              // ── X-Ray preview image
+              // ── X-Ray preview image (supports base64 data: URIs and https:// URLs)
               ClipRRect(
                 borderRadius: BorderRadius.circular(12),
-                child: Image.network(
-                  xrayUrl,
-                  width: double.infinity,
-                  fit: BoxFit.contain,
-                  loadingBuilder: (context, child, loadingProgress) {
-                    if (loadingProgress == null) return child;
-                    return Container(
-                      height: 180,
-                      alignment: Alignment.center,
-                      child: CircularProgressIndicator(
-                        value: loadingProgress.expectedTotalBytes != null
-                            ? loadingProgress.cumulativeBytesLoaded /
-                                loadingProgress.expectedTotalBytes!
-                            : null,
-                        color: const Color(0xFF00897B),
-                      ),
-                    );
-                  },
-                  errorBuilder: (context, error, stackTrace) => Container(
-                    height: 120,
-                    alignment: Alignment.center,
-                    decoration: BoxDecoration(
-                      color: Colors.grey.shade100,
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                    child: const Column(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        Icon(Icons.broken_image_rounded,
-                            color: Colors.grey, size: 32),
-                        SizedBox(height: 6),
-                        Text('Could not load image',
-                            style: TextStyle(
-                                color: Colors.grey, fontSize: 12)),
-                      ],
-                    ),
-                  ),
-                ),
+                child: _buildXrayImage(xrayUrl),
               ),
  
               // ── Doctor note
@@ -240,15 +205,30 @@ class _XRayDownloadButtonState extends State<_XRayDownloadButton> {
   Future<void> _download() async {
     setState(() => _loading = true);
     try {
-      final response = await http.get(Uri.parse(widget.xrayUrl));
-      if (response.statusCode != 200) {
-        throw Exception('Could not download (HTTP ${response.statusCode})');
+      final Uint8List bytes;
+      final url = widget.xrayUrl;
+      if (url.startsWith('data:')) {
+        // base64 data URI — decode directly, no network needed
+        final comma = url.indexOf(',');
+        final b64 = comma >= 0 ? url.substring(comma + 1) : url;
+        bytes = base64Decode(b64);
+      } else {
+        // Legacy https:// URL — fetch over the network
+        final client = HttpClient();
+        final req = await client.getUrl(Uri.parse(url));
+        final resp = await req.close();
+        if (resp.statusCode != 200) {
+          throw Exception('Could not download (HTTP ${resp.statusCode})');
+        }
+        final chunks = <int>[];
+        await for (final chunk in resp) {
+          chunks.addAll(chunk);
+        }
+        bytes = Uint8List.fromList(chunks);
+        client.close();
       }
-      final fileName =
-          'XRay_${DateTime.now().millisecondsSinceEpoch}.jpg';
-      // Opens native share/save sheet
-      // Android → "Save to Downloads"  |  iOS → "Save to Files"
-      await Printing.sharePdf(bytes: response.bodyBytes, filename: fileName);
+      final fileName = 'XRay_${DateTime.now().millisecondsSinceEpoch}.jpg';
+      await Printing.sharePdf(bytes: bytes, filename: fileName);
 
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -307,4 +287,75 @@ class _XRayDownloadButtonState extends State<_XRayDownloadButton> {
       onPressed: _loading ? null : _download,
     );
   }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Helper: renders a base64 data: URI or a regular https:// URL
+// ─────────────────────────────────────────────────────────────────────────────
+Widget _buildXrayImage(String imageData) {
+  if (imageData.isEmpty) {
+    return Container(
+      height: 180,
+      color: Colors.grey.shade100,
+      alignment: Alignment.center,
+      child: const Icon(Icons.image_not_supported_rounded,
+          color: Colors.grey, size: 36),
+    );
+  }
+  if (imageData.startsWith('data:')) {
+    final comma = imageData.indexOf(',');
+    final b64 = comma >= 0 ? imageData.substring(comma + 1) : imageData;
+    try {
+      final bytes = base64Decode(b64);
+      return Image.memory(
+        bytes,
+        width: double.infinity,
+        fit: BoxFit.contain,
+        errorBuilder: (_, __, ___) => Container(
+          height: 120,
+          alignment: Alignment.center,
+          child: const Icon(Icons.broken_image_rounded,
+              color: Colors.grey, size: 32),
+        ),
+      );
+    } catch (_) {
+      return Container(
+        height: 120,
+        alignment: Alignment.center,
+        child: const Icon(Icons.broken_image_rounded,
+            color: Colors.grey, size: 32),
+      );
+    }
+  }
+  return Image.network(
+    imageData,
+    width: double.infinity,
+    fit: BoxFit.contain,
+    loadingBuilder: (ctx, child, prog) {
+      if (prog == null) return child;
+      return Container(
+        height: 180,
+        alignment: Alignment.center,
+        child: CircularProgressIndicator(
+          value: prog.expectedTotalBytes != null
+              ? prog.cumulativeBytesLoaded / prog.expectedTotalBytes!
+              : null,
+          color: const Color(0xFF00897B),
+        ),
+      );
+    },
+    errorBuilder: (_, __, ___) => Container(
+      height: 120,
+      alignment: Alignment.center,
+      child: const Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          Icon(Icons.broken_image_rounded, color: Colors.grey, size: 32),
+          SizedBox(height: 6),
+          Text('Could not load image',
+              style: TextStyle(color: Colors.grey, fontSize: 12)),
+        ],
+      ),
+    ),
+  );
 }

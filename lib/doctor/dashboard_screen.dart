@@ -1,86 +1,88 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'doctor_colors.dart';
- 
+
 import 'add_patient_screen.dart';
 import 'records_screen.dart';
 import 'reports_screen.dart';
- 
+import 'appointment_screen.dart';
+
 class DashboardScreen extends StatefulWidget {
   const DashboardScreen({super.key});
   @override
   State<DashboardScreen> createState() => _DashboardScreenState();
 }
- 
+
 class _DashboardScreenState extends State<DashboardScreen> {
-  bool _isLoading = true;
   String _doctorName = 'Doctor';
- 
-  // real counts from Firestore
   int _totalPatients = 0;
-  int _todayVisits = 0;
-  int _pendingCount = 0;
- 
-  // today's appointments from Firestore
+
+  // Realtime stream subscriptions
+  StreamSubscription<QuerySnapshot>? _todaySub;
+  StreamSubscription<QuerySnapshot>? _pendingSub;
+  StreamSubscription<QuerySnapshot>? _patientsSub;
+
   List<Map<String, dynamic>> _todayApts = [];
- 
+  List<Map<String, dynamic>> _pendingApts = [];
+
+  final String _uid = FirebaseAuth.instance.currentUser?.uid ?? '';
+
   @override
   void initState() {
     super.initState();
-    _loadDashboardData();
+    _loadDoctorName();
+    _subscribeStreams();
   }
- 
-  Future<void> _loadDashboardData() async {
+
+  @override
+  void dispose() {
+    _todaySub?.cancel();
+    _pendingSub?.cancel();
+    _patientsSub?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _loadDoctorName() async {
+    if (_uid.isEmpty) return;
     try {
-      final uid = FirebaseAuth.instance.currentUser?.uid;
-      if (uid == null) {
-        if (mounted) setState(() => _isLoading = false);
-        return;
-      }
- 
-      // Load doctor name
-      final doctorDoc = await FirebaseFirestore.instance
+      final doc = await FirebaseFirestore.instance
           .collection('doctors')
-          .doc(uid)
+          .doc(_uid)
           .get();
-      if (doctorDoc.exists) {
-        final data = doctorDoc.data()!;
+      if (doc.exists && mounted) {
+        final data = doc.data()!;
         final first = data['firstName'] ?? '';
-        final last  = data['lastName']  ?? '';
-        _doctorName = 'Dr. $first $last'.trim();
+        final last = data['lastName'] ?? '';
+        setState(() => _doctorName = 'Dr. $first $last'.trim());
       }
- 
-      // Count patients assigned to this doctor
-      final patientsSnap = await FirebaseFirestore.instance
-          .collection('patients')
-          .where('doctorId', isEqualTo: uid)
-          .get();
-      _totalPatients = patientsSnap.docs.length;
- 
-      // Today's date range
-      final now   = DateTime.now();
-      final start = DateTime(now.year, now.month, now.day);
-      final end   = start.add(const Duration(days: 1));
- 
-      // Count today's appointments (confirmed + pending — exclude cancelled)
-      final todaySnap = await FirebaseFirestore.instance
-          .collection('appointments')
-          .where('doctorId', isEqualTo: uid)
-          .where('date', isGreaterThanOrEqualTo: Timestamp.fromDate(start))
-          .where('date', isLessThan: Timestamp.fromDate(end))
-          .get();
-      // Filter out cancelled in memory (Firestore doesn't support != queries with range)
-      final activeDocs = todaySnap.docs.where((d) {
+    } catch (_) {}
+  }
+
+  void _subscribeStreams() {
+    if (_uid.isEmpty) return;
+    final db = FirebaseFirestore.instance;
+
+    // ── Today's appointments (real-time) ────────────────────────────────────
+    final now = DateTime.now();
+    final startOfDay = DateTime(now.year, now.month, now.day);
+    final endOfDay = startOfDay.add(const Duration(days: 1));
+
+    _todaySub = db
+        .collection('appointments')
+        .where('doctorId', isEqualTo: _uid)
+        .where('date', isGreaterThanOrEqualTo: Timestamp.fromDate(startOfDay))
+        .where('date', isLessThan: Timestamp.fromDate(endOfDay))
+        .snapshots()
+        .listen((snap) {
+      final active = snap.docs.where((d) {
         final s = (d.data()['status'] as String? ?? '');
-        return s != 'cancelled';
+        return s != 'cancelled' && s != 'declined';
       }).toList();
-      _todayVisits = activeDocs.length;
- 
-      // Build today's schedule list
-      _todayApts = activeDocs.map((d) {
+
+      final apts = active.map((d) {
         final data = d.data();
-        // Prefer stored 'time' string; fall back to Timestamp hours
         String time = data['time'] as String? ?? '';
         if (time.isEmpty) {
           final ts = data['date'] as Timestamp?;
@@ -92,62 +94,160 @@ class _DashboardScreenState extends State<DashboardScreen> {
           }
         }
         return {
+          'id': d.id,
           'name': data['patientName'] ?? 'Patient',
           'time': time,
-          // FIX: appointments store 'service', not 'type'
           'type': data['service'] ?? data['type'] ?? 'Appointment',
           'status': data['status'] ?? 'confirmed',
+          'patientId': data['patientId'] ?? '',
         };
       }).toList();
-      _todayApts.sort((a, b) => (a['time'] as String).compareTo(b['time'] as String));
- 
-      // Count pending requests for this doctor
-      final pendingSnap = await FirebaseFirestore.instance
-          .collection('appointments')
-          .where('doctorId', isEqualTo: uid)
-          .where('status', isEqualTo: 'pending')
-          .get();
-      _pendingCount = pendingSnap.docs.length;
- 
-    } catch (_) {}
- 
-    if (mounted) setState(() => _isLoading = false);
+
+      apts.sort((a, b) => (a['time'] as String).compareTo(b['time'] as String));
+      if (mounted) setState(() => _todayApts = apts);
+    });
+
+    // ── Pending requests (real-time) ─────────────────────────────────────────
+    _pendingSub = db
+        .collection('appointments')
+        .where('doctorId', isEqualTo: _uid)
+        .where('status', isEqualTo: 'pending')
+        .snapshots()
+        .listen((snap) {
+      final pending = snap.docs.map((d) {
+        final data = d.data();
+        DateTime? date;
+        if (data['date'] is Timestamp) {
+          date = (data['date'] as Timestamp).toDate();
+        }
+        return {
+          'id': d.id,
+          'name': data['patientName'] ?? 'Patient',
+          'service': data['service'] ?? '—',
+          'time': data['time'] ?? '—',
+          'phone': data['patientPhone'] ?? '',
+          'notes': data['notes'] ?? '',
+          'patientId': data['patientId'] ?? '',
+          'date': date,
+          'rawData': data,
+        };
+      }).toList();
+      if (mounted) setState(() => _pendingApts = pending);
+    });
+
+    // ── Total patients (real-time) ───────────────────────────────────────────
+    _patientsSub = db
+        .collection('doctors')
+        .doc(_uid)
+        .collection('patients')
+        .snapshots()
+        .listen((snap) {
+      if (mounted) setState(() => _totalPatients = snap.docs.length);
+    });
   }
- 
+
+  // ── Accept / Decline ────────────────────────────────────────────────────────
+  Future<void> _updateStatus(
+      String appointmentId, String status, Map<String, dynamic> data) async {
+    try {
+      final db = FirebaseFirestore.instance;
+
+      // 1. Update global appointments collection
+      await db.collection('appointments').doc(appointmentId).update({'status': status});
+
+      // 2. Update doctor's subcollection (best-effort)
+      try {
+        await db
+            .collection('doctors')
+            .doc(_uid)
+            .collection('appointments')
+            .doc(appointmentId)
+            .update({'status': status});
+      } catch (_) {}
+
+      // 3. Send patient notification
+      final patientId = data['patientId'] as String?;
+      if (patientId != null && patientId.isNotEmpty) {
+        try {
+          await db
+              .collection('patients')
+              .doc(patientId)
+              .collection('notifications')
+              .add({
+            'type': 'appointment_update',
+            'appointmentId': appointmentId,
+            'doctorId': _uid,
+            'doctorName': data['doctorName'] ?? '',
+            'service': data['service'] ?? '',
+            'date': data['date'],
+            'time': data['time'] ?? '',
+            'status': status,
+            'message': status == 'confirmed'
+                ? 'Your appointment has been confirmed by the doctor.'
+                : 'Your appointment request was declined.',
+            'createdAt': Timestamp.now(),
+          });
+        } catch (_) {}
+      }
+
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text(
+            status == 'confirmed' ? '✅ Appointment confirmed' : '❌ Appointment declined',
+            style: const TextStyle(color: DC.text),
+          ),
+          backgroundColor: DC.card,
+          behavior: SnackBarBehavior.floating,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(12),
+            side: BorderSide(
+              color: (status == 'confirmed' ? DC.green : Colors.red).withOpacity(0.5),
+            ),
+          ),
+        ));
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Error: $e'), backgroundColor: DC.danger),
+        );
+      }
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       backgroundColor: DC.bg,
       body: Container(
         decoration: const BoxDecoration(gradient: DC.bgGrad),
-        child: _isLoading
-            ? const Center(child: CircularProgressIndicator(color: DC.green))
-            : SafeArea(
-                child: Column(
+        child: SafeArea(
+          child: Column(
+            children: [
+              _buildHeader(context),
+              Expanded(
+                child: ListView(
+                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
+                  physics: const BouncingScrollPhysics(),
                   children: [
-                    _buildHeader(context),
-                    Expanded(
-                      child: ListView(
-                        padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
-                        physics: const BouncingScrollPhysics(),
-                        children: [
-                          _buildStatsRow(),
-                          const SizedBox(height: 20),
-                          _buildQuickActions(context),
-                          const SizedBox(height: 20),
-                          _buildTodaySchedule(),
-                          const SizedBox(height: 20),
-                          _buildPendingRequests(),
-                        ],
-                      ),
-                    ),
+                    _buildStatsRow(),
+                    const SizedBox(height: 20),
+                    _buildQuickActions(context),
+                    const SizedBox(height: 20),
+                    _buildTodaySchedule(),
+                    const SizedBox(height: 20),
+                    _buildPendingRequests(),
                   ],
                 ),
               ),
+            ],
+          ),
+        ),
       ),
     );
   }
- 
+
+  // ── Header ───────────────────────────────────────────────────────────────────
   Widget _buildHeader(BuildContext context) {
     return Container(
       padding: const EdgeInsets.fromLTRB(20, 16, 20, 16),
@@ -170,7 +270,35 @@ class _DashboardScreenState extends State<DashboardScreen> {
               border: Border.all(color: DC.border),
             ),
             child: IconButton(
-              icon: const Icon(Icons.notifications_outlined, color: DC.green),
+              icon: Stack(
+                clipBehavior: Clip.none,
+                children: [
+                  const Icon(Icons.notifications_outlined, color: DC.green),
+                  if (_pendingApts.isNotEmpty)
+                    Positioned(
+                      top: -4,
+                      right: -4,
+                      child: Container(
+                        width: 14,
+                        height: 14,
+                        decoration: const BoxDecoration(
+                          color: DC.warning,
+                          shape: BoxShape.circle,
+                        ),
+                        child: Center(
+                          child: Text(
+                            '${_pendingApts.length}',
+                            style: const TextStyle(
+                              color: Colors.black,
+                              fontSize: 9,
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
               onPressed: () => _showNotifications(context),
             ),
           ),
@@ -178,7 +306,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
       ),
     );
   }
- 
+
   void _showNotifications(BuildContext context) {
     showModalBottomSheet(
       context: context,
@@ -194,34 +322,55 @@ class _DashboardScreenState extends State<DashboardScreen> {
             const Text('Notifications',
                 style: TextStyle(color: DC.text, fontSize: 18, fontWeight: FontWeight.bold)),
             const SizedBox(height: 16),
-            Center(
-              child: Column(
-                children: const [
-                  Icon(Icons.notifications_none_rounded, color: DC.textMuted, size: 40),
-                  SizedBox(height: 8),
-                  Text('No notifications yet', style: TextStyle(color: DC.textSub)),
-                ],
-              ),
-            ),
+            if (_pendingApts.isEmpty)
+              const Center(
+                child: Column(
+                  children: [
+                    Icon(Icons.notifications_none_rounded, color: DC.textMuted, size: 40),
+                    SizedBox(height: 8),
+                    Text('No notifications yet', style: TextStyle(color: DC.textSub)),
+                  ],
+                ),
+              )
+            else
+              ...(_pendingApts.take(5).map((p) => ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    leading: CircleAvatar(
+                      backgroundColor: DC.warning.withOpacity(0.12),
+                      child: const Icon(Icons.pending_actions_rounded,
+                          color: DC.warning, size: 18),
+                    ),
+                    title: Text('${p['name']} requested an appointment',
+                        style: const TextStyle(color: DC.text, fontSize: 13)),
+                    subtitle: Text(p['service'] as String,
+                        style: const TextStyle(color: DC.textSub, fontSize: 11)),
+                  ))),
             const SizedBox(height: 20),
           ],
         ),
       ),
     );
   }
- 
+
+  // ── Stats row ─────────────────────────────────────────────────────────────────
   Widget _buildStatsRow() {
+    final todayCount = _todayApts
+        .where((a) =>
+            (a['status'] as String) == 'confirmed' ||
+            (a['status'] as String) == 'pending')
+        .length;
+
     return Row(
       children: [
         _statCard(_totalPatients.toString(), 'Total Patients', Icons.people_outline, DC.green),
         const SizedBox(width: 12),
-        _statCard(_todayVisits.toString(), 'Today Visits', Icons.calendar_today_outlined, DC.info),
+        _statCard(todayCount.toString(), 'Today Visits', Icons.calendar_today_outlined, DC.info),
         const SizedBox(width: 12),
-        _statCard(_pendingCount.toString(), 'Pending', Icons.pending_actions_outlined, DC.warning),
+        _statCard(_pendingApts.length.toString(), 'Pending', Icons.pending_actions_outlined, DC.warning),
       ],
     );
   }
- 
+
   Widget _statCard(String val, String label, IconData icon, Color color) {
     return Expanded(
       child: Container(
@@ -232,14 +381,16 @@ class _DashboardScreenState extends State<DashboardScreen> {
           children: [
             Icon(icon, color: color, size: 20),
             const SizedBox(height: 10),
-            Text(val, style: const TextStyle(color: DC.text, fontSize: 20, fontWeight: FontWeight.bold)),
+            Text(val,
+                style: const TextStyle(color: DC.text, fontSize: 20, fontWeight: FontWeight.bold)),
             Text(label, style: const TextStyle(color: DC.textSub, fontSize: 10)),
           ],
         ),
       ),
     );
   }
- 
+
+  // ── Quick actions ─────────────────────────────────────────────────────────────
   Widget _buildQuickActions(BuildContext context) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -251,24 +402,21 @@ class _DashboardScreenState extends State<DashboardScreen> {
           mainAxisAlignment: MainAxisAlignment.spaceEvenly,
           children: [
             _actionBtn(Icons.person_add_rounded, 'Add Patient', DC.green, () async {
-              await Navigator.push(context,
-                  MaterialPageRoute(builder: (_) => const AddPatientScreen()));
-              _loadDashboardData(); // FIX: refresh counts after adding patient
+              await Navigator.push(
+                  context, MaterialPageRoute(builder: (_) => const AddPatientScreen()));
             }),
             _actionBtn(Icons.assignment_rounded, 'Records', DC.info, () {
-              Navigator.push(context,
-                  MaterialPageRoute(builder: (_) => const RecordsScreen()));
+              Navigator.push(context, MaterialPageRoute(builder: (_) => const RecordsScreen()));
             }),
             _actionBtn(Icons.bar_chart_rounded, 'Reports', DC.danger, () {
-              Navigator.push(context,
-                  MaterialPageRoute(builder: (_) => const ReportsScreen()));
+              Navigator.push(context, MaterialPageRoute(builder: (_) => const ReportsScreen()));
             }),
           ],
         ),
       ],
     );
   }
- 
+
   Widget _actionBtn(IconData icon, String label, Color color, VoidCallback onTap) {
     return GestureDetector(
       onTap: onTap,
@@ -289,8 +437,15 @@ class _DashboardScreenState extends State<DashboardScreen> {
       ),
     );
   }
- 
+
+  // ── Today's Schedule ──────────────────────────────────────────────────────────
   Widget _buildTodaySchedule() {
+    final visible = _todayApts
+        .where((a) =>
+            (a['status'] as String) == 'confirmed' ||
+            (a['status'] as String) == 'pending')
+        .toList();
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -299,12 +454,12 @@ class _DashboardScreenState extends State<DashboardScreen> {
             const Text("Today's Schedule",
                 style: TextStyle(color: DC.text, fontWeight: FontWeight.bold, fontSize: 15)),
             const Spacer(),
-            Text('${_todayApts.length} apts',
+            Text('${visible.length} apt${visible.length == 1 ? '' : 's'}',
                 style: const TextStyle(color: DC.textSub, fontSize: 12)),
           ],
         ),
         const SizedBox(height: 12),
-        if (_todayApts.isEmpty)
+        if (visible.isEmpty)
           Container(
             padding: const EdgeInsets.all(20),
             decoration: DC.cardDecoration,
@@ -313,23 +468,25 @@ class _DashboardScreenState extends State<DashboardScreen> {
                 children: [
                   Icon(Icons.calendar_today_outlined, color: DC.textMuted, size: 36),
                   SizedBox(height: 8),
-                  Text('No appointments today',
-                      style: TextStyle(color: DC.textSub, fontSize: 13)),
+                  Text('No appointments today', style: TextStyle(color: DC.textSub, fontSize: 13)),
                 ],
               ),
             ),
           )
         else
-          ..._todayApts.map((a) => _aptCard(
-              a['name'] as String,
-              a['time'] as String,
-              a['type'] as String,
-              DC.green)),
+          ...visible.map((a) => _aptCard(
+                a['name'] as String,
+                a['time'] as String,
+                a['type'] as String,
+                a['status'] as String,
+              )),
       ],
     );
   }
- 
-  Widget _aptCard(String name, String time, String type, Color color) {
+
+  Widget _aptCard(String name, String time, String type, String status) {
+    final isConfirmed = status == 'confirmed';
+    final color = isConfirmed ? DC.green : DC.warning;
     return Container(
       margin: const EdgeInsets.only(bottom: 10),
       padding: const EdgeInsets.all(14),
@@ -358,27 +515,50 @@ class _DashboardScreenState extends State<DashboardScreen> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(name,
-                    style: const TextStyle(color: DC.text, fontWeight: FontWeight.w600)),
-                Text(type,
-                    style: const TextStyle(color: DC.textSub, fontSize: 12)),
+                Text(name, style: const TextStyle(color: DC.text, fontWeight: FontWeight.w600)),
+                Text(type, style: const TextStyle(color: DC.textSub, fontSize: 12)),
               ],
             ),
           ),
-          const Icon(Icons.chevron_right_rounded, color: DC.textMuted, size: 18),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+            decoration: BoxDecoration(
+              color: color.withOpacity(0.1),
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: color.withOpacity(0.35)),
+            ),
+            child: Text(
+              isConfirmed ? 'CONFIRMED' : 'PENDING',
+              style: TextStyle(color: color, fontSize: 9, fontWeight: FontWeight.bold),
+            ),
+          ),
         ],
       ),
     );
   }
- 
+
+  // ── Pending Requests ──────────────────────────────────────────────────────────
   Widget _buildPendingRequests() {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        const Text('Pending Requests',
-            style: TextStyle(color: DC.text, fontWeight: FontWeight.bold, fontSize: 15)),
+        Row(
+          children: [
+            const Text('Pending Requests',
+                style: TextStyle(color: DC.text, fontWeight: FontWeight.bold, fontSize: 15)),
+            const Spacer(),
+            if (_pendingApts.isNotEmpty)
+              GestureDetector(
+                onTap: () => Navigator.push(
+                  context,
+                  MaterialPageRoute(builder: (_) => const AppointmentScreen()),
+                ),
+                child: const Text('View All', style: TextStyle(color: DC.green, fontSize: 12)),
+              ),
+          ],
+        ),
         const SizedBox(height: 12),
-        if (_pendingCount == 0)
+        if (_pendingApts.isEmpty)
           Container(
             padding: const EdgeInsets.all(20),
             decoration: DC.cardDecoration,
@@ -387,42 +567,173 @@ class _DashboardScreenState extends State<DashboardScreen> {
                 children: [
                   Icon(Icons.pending_actions_outlined, color: DC.textMuted, size: 36),
                   SizedBox(height: 8),
-                  Text('No pending requests',
-                      style: TextStyle(color: DC.textSub, fontSize: 13)),
+                  Text('No pending requests', style: TextStyle(color: DC.textSub, fontSize: 13)),
                 ],
               ),
             ),
           )
         else
-          Container(
+          ..._pendingApts.map((p) => _pendingCard(p)),
+      ],
+    );
+  }
+
+  Widget _pendingCard(Map<String, dynamic> p) {
+    final name = p['name'] as String;
+    final service = p['service'] as String;
+    final time = p['time'] as String;
+    final date = p['date'] as DateTime?;
+    final phone = p['phone'] as String;
+    final rawData = p['rawData'] as Map<String, dynamic>;
+    final docId = p['id'] as String;
+
+    final dateStr = date != null
+        ? '${_weekday(date.weekday)}, ${date.day} ${_month(date.month)} ${date.year}'
+        : '—';
+
+    return Container(
+      margin: const EdgeInsets.only(bottom: 12),
+      decoration: BoxDecoration(
+        color: DC.card,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: DC.warning.withOpacity(0.45), width: 1.2),
+        boxShadow: [BoxShadow(color: DC.warning.withOpacity(0.06), blurRadius: 10)],
+      ),
+      child: Column(
+        children: [
+          // Card header
+          Padding(
             padding: const EdgeInsets.all(14),
-            decoration: BoxDecoration(
-              color: DC.warning.withOpacity(0.08),
-              borderRadius: BorderRadius.circular(16),
-              border: Border.all(color: DC.warning.withOpacity(0.3)),
-            ),
             child: Row(
               children: [
-                const Icon(Icons.pending_actions_rounded, color: DC.warning),
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                  decoration: BoxDecoration(
+                    color: DC.warning.withOpacity(0.12),
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: const Text('NEW',
+                      style: TextStyle(
+                          color: DC.warning, fontSize: 10, fontWeight: FontWeight.bold)),
+                ),
+                const SizedBox(width: 10),
+                CircleAvatar(
+                  radius: 20,
+                  backgroundColor: DC.warning.withOpacity(0.12),
+                  child: Text(
+                    name.isNotEmpty ? name[0].toUpperCase() : 'P',
+                    style: const TextStyle(color: DC.warning, fontWeight: FontWeight.bold),
+                  ),
+                ),
                 const SizedBox(width: 12),
                 Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text('$_pendingCount appointment request${_pendingCount == 1 ? '' : 's'} waiting',
-                          style: const TextStyle(color: DC.text, fontWeight: FontWeight.w600)),
-                      const Text('Tap Requests tab to review',
-                          style: TextStyle(color: DC.textSub, fontSize: 12)),
+                      Text(name,
+                          style: const TextStyle(
+                              color: DC.text, fontWeight: FontWeight.bold, fontSize: 14)),
+                      Text(service,
+                          style: const TextStyle(color: DC.textSub, fontSize: 12)),
                     ],
                   ),
                 ),
-                const Icon(Icons.arrow_forward_ios_rounded, color: DC.warning, size: 14),
               ],
             ),
           ),
-      ],
+          Container(height: 1, color: DC.border),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(14, 12, 14, 14),
+            child: Column(
+              children: [
+                _detailRow(Icons.calendar_today_outlined, 'Date', dateStr),
+                _detailRow(Icons.access_time_rounded, 'Time', time),
+                if (phone.isNotEmpty) _detailRow(Icons.phone_outlined, 'Phone', phone),
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Expanded(
+                      child: _actionButton(
+                        label: 'Accept',
+                        icon: Icons.check_circle_rounded,
+                        color: DC.green,
+                        onTap: () => _updateStatus(docId, 'confirmed', rawData),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: _actionButton(
+                        label: 'Decline',
+                        icon: Icons.cancel_rounded,
+                        color: Colors.red,
+                        onTap: () => _updateStatus(docId, 'cancelled', rawData),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
     );
   }
+
+  Widget _detailRow(IconData icon, String label, String value) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: Row(
+        children: [
+          Icon(icon, color: DC.green, size: 15),
+          const SizedBox(width: 8),
+          Text(label, style: const TextStyle(color: DC.textSub, fontSize: 12)),
+          const Spacer(),
+          Text(value,
+              style: const TextStyle(
+                  color: DC.text, fontWeight: FontWeight.w600, fontSize: 12)),
+        ],
+      ),
+    );
+  }
+
+  Widget _actionButton({
+    required String label,
+    required IconData icon,
+    required Color color,
+    required VoidCallback onTap,
+  }) {
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(vertical: 11),
+        decoration: BoxDecoration(
+          color: color.withOpacity(0.1),
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: color.withOpacity(0.4)),
+        ),
+        child: Row(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Icon(icon, color: color, size: 17),
+            const SizedBox(width: 6),
+            Text(label,
+                style: TextStyle(color: color, fontWeight: FontWeight.bold, fontSize: 13)),
+          ],
+        ),
+      ),
+    );
+  }
+
+  String _weekday(int w) {
+    const days = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+    return days[(w - 1).clamp(0, 6)];
+  }
+
+  String _month(int m) {
+    const months = [
+      '', 'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+      'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'
+    ];
+    return months[m.clamp(1, 12)];
+  }
 }
- 
- 

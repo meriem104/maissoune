@@ -73,7 +73,7 @@ class _PatientListScreenState extends State<PatientListScreen> {
         };
         colorIndex++;
       }
-
+ 
       // 3. ALL appointments for this doctor — pick up any patient not yet seen
       final apptSnap = await FirebaseFirestore.instance
           .collection('appointments')
@@ -155,6 +155,7 @@ class _PatientListScreenState extends State<PatientListScreen> {
   }
  
   Future<void> _deletePatient(Map<String, dynamic> p) async {
+    final name = p['name'] as String? ?? 'this patient';
     final confirm = await showDialog<bool>(
       context: context,
       builder: (_) => AlertDialog(
@@ -163,44 +164,97 @@ class _PatientListScreenState extends State<PatientListScreen> {
           borderRadius: BorderRadius.circular(16),
           side: const BorderSide(color: DC.border),
         ),
-        title: const Text('Supprimer le patient',
-            style: TextStyle(color: DC.text)),
+        title: Row(
+          children: const [
+            Icon(Icons.warning_amber_rounded, color: DC.danger, size: 22),
+            SizedBox(width: 8),
+            Text('Remove Patient', style: TextStyle(color: DC.text)),
+          ],
+        ),
         content: Text(
-          'Supprimer ${p['name']} de votre liste ?',
+          'Remove $name from your patient list? This cannot be undone.',
           style: const TextStyle(color: DC.textSub),
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context, false),
-            child: const Text('Annuler',
-                style: TextStyle(color: DC.textSub)),
+            child: const Text('Cancel', style: TextStyle(color: DC.textSub)),
           ),
           ElevatedButton(
             style: ElevatedButton.styleFrom(
-                backgroundColor: DC.danger, foregroundColor: Colors.white),
+                backgroundColor: DC.danger, foregroundColor: Colors.white,
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10))),
             onPressed: () => Navigator.pop(context, true),
-            child: const Text('Supprimer'),
+            child: const Text('Remove'),
           ),
         ],
       ),
     );
-    if (confirm == true) {
+    if (confirm != true) return;
+ 
+    try {
+      final uid = FirebaseAuth.instance.currentUser?.uid;
+      if (uid == null) return;
+      final db = FirebaseFirestore.instance;
+      final patientId = p['id'] as String;
+ 
+      // 1. Remove from doctor's patients subcollection
       try {
-        final uid = FirebaseAuth.instance.currentUser?.uid;
-        // Delete from doctor's own subcollection (always safe)
-        if (uid != null) {
-          await FirebaseFirestore.instance
-              .collection('doctors')
-              .doc(uid)
-              .collection('patients')
-              .doc(p['id'] as String)
-              .delete();
+        await db
+            .collection('doctors')
+            .doc(uid)
+            .collection('patients')
+            .doc(patientId)
+            .delete();
+      } catch (_) {}
+
+      // 2. Remove from doctor's appointments subcollection
+      try {
+        final appts = await db
+            .collection('doctors')
+            .doc(uid)
+            .collection('appointments')
+            .where('patientId', isEqualTo: patientId)
+            .get();
+        for (final doc in appts.docs) {
+          await doc.reference.delete();
         }
-        setState(() {
-          _patients.removeWhere((x) => x['id'] == p['id']);
-        });
-      } catch (e) {
-        debugPrint('Delete error: $e');
+      } catch (_) {}
+
+      // 3. Cancel (or delete) from global appointments collection.
+      //    Rules allow delete when resource.data.doctorId == request.auth.uid ✅
+      try {
+        final globalAppts = await db
+            .collection('appointments')
+            .where('doctorId', isEqualTo: uid)
+            .where('patientId', isEqualTo: patientId)
+            .get();
+        for (final doc in globalAppts.docs) {
+          await doc.reference.delete();
+        }
+      } catch (_) {}
+
+      // 4. Update UI immediately
+      if (mounted) {
+        setState(() => _patients.removeWhere((x) => x['id'] == patientId));
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text('$name removed from your list.',
+              style: const TextStyle(color: DC.text)),
+          backgroundColor: DC.card,
+          behavior: SnackBarBehavior.floating,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(12),
+            side: BorderSide(color: DC.danger.withOpacity(0.4)),
+          ),
+        ));
+      }
+    } catch (e) {
+      debugPrint('Delete error: $e');
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text('Error: $e', style: const TextStyle(color: DC.text)),
+          backgroundColor: DC.card,
+        ));
       }
     }
   }
@@ -355,7 +409,69 @@ class _PatientListScreenState extends State<PatientListScreen> {
  
   Widget _buildCard(BuildContext context, Map<String, dynamic> p) {
     final color = p['color'] as Color;
-    return Container(
+    return Dismissible(
+      key: Key('patient_${p['id']}'),
+      direction: DismissDirection.endToStart,
+      confirmDismiss: (_) async {
+        // Show confirm dialog before actually dismissing
+        final ok = await showDialog<bool>(
+          context: context,
+          builder: (_) => AlertDialog(
+            backgroundColor: DC.card,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(16),
+              side: const BorderSide(color: DC.border),
+            ),
+            title: Row(
+              children: const [
+                Icon(Icons.warning_amber_rounded, color: DC.danger, size: 22),
+                SizedBox(width: 8),
+                Text('Remove Patient', style: TextStyle(color: DC.text)),
+              ],
+            ),
+            content: Text(
+              'Remove ${p['name']} from your patient list? This cannot be undone.',
+              style: const TextStyle(color: DC.textSub),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(context, false),
+                child: const Text('Cancel', style: TextStyle(color: DC.textSub)),
+              ),
+              ElevatedButton(
+                style: ElevatedButton.styleFrom(
+                    backgroundColor: DC.danger, foregroundColor: Colors.white,
+                    shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(10))),
+                onPressed: () => Navigator.pop(context, true),
+                child: const Text('Remove'),
+              ),
+            ],
+          ),
+        );
+        return ok ?? false;
+      },
+      onDismissed: (_) => _deletePatient(p),
+      background: Container(
+        margin: const EdgeInsets.only(bottom: 12),
+        decoration: BoxDecoration(
+          color: DC.danger.withOpacity(0.15),
+          borderRadius: BorderRadius.circular(16),
+          border: Border.all(color: DC.danger.withOpacity(0.4)),
+        ),
+        alignment: Alignment.centerRight,
+        padding: const EdgeInsets.only(right: 20),
+        child: const Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Icon(Icons.delete_outline_rounded, color: DC.danger, size: 24),
+            SizedBox(height: 4),
+            Text('Remove', style: TextStyle(color: DC.danger, fontSize: 11,
+                fontWeight: FontWeight.bold)),
+          ],
+        ),
+      ),
+      child: Container(
       margin: const EdgeInsets.only(bottom: 12),
       decoration: DC.cardDecoration,
       child: ListTile(
@@ -443,7 +559,7 @@ class _PatientListScreenState extends State<PatientListScreen> {
               icon: const Icon(Icons.delete_outline_rounded,
                   color: DC.danger, size: 18),
               onPressed: () => _deletePatient(p),
-              tooltip: 'Supprimer',
+              tooltip: 'Remove patient',
             ),
             const Icon(Icons.chevron_right_rounded,
                 color: DC.textMuted, size: 18),
@@ -461,6 +577,7 @@ class _PatientListScreenState extends State<PatientListScreen> {
           ),
         ),
       ),
-    );
+    ),   // closes Dismissible child Container
+    );   // closes Dismissible
   }
 }

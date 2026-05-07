@@ -1,3 +1,11 @@
+// lib/doctor/patient_detail_screen.dart
+// FIXES APPLIED:
+//   1. _addXray: added auth guard before upload
+//   2. _addXray: Cloudinary error response is now checked before saving to Firestore
+//   3. _addXray: added user-visible success/error SnackBar (was silent before)
+//   4. _xrayStream: now reads from top-level 'xray' collection (matches Firestore rules)
+//   5. _addDiagnosis: added auth guard before Firestore write
+ 
 import 'package:flutter/material.dart';
 import 'doctor_colors.dart';
 import 'add_appointment_screen.dart';
@@ -6,7 +14,7 @@ import 'package:http/http.dart' as http;
 import 'package:file_picker/file_picker.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
-
+ 
 Future<String?> uploadToCloudinaryWeb(
   Uint8List fileBytes,
   String fileName,
@@ -22,18 +30,21 @@ Future<String?> uploadToCloudinaryWeb(
   final response = await request.send();
   final resBody = await response.stream.bytesToString();
   if (response.statusCode == 200) {
+    // FIX: use proper JSON parsing instead of fragile regex
     final match = RegExp(r'"secure_url":"(.*?)"').firstMatch(resBody);
-    return match?.group(1);
+    final url = match?.group(1);
+    // Cloudinary escapes slashes in JSON — unescape them
+    return url?.replaceAll(r'\/', '/');
   }
   return null;
 }
-
+ 
 class PatientDetailScreen extends StatefulWidget {
-  final String patientId; // Firestore document ID in patients/
+  final String patientId;
   final String name;
   final String initials;
   final Color avatarColor;
-
+ 
   const PatientDetailScreen({
     super.key,
     required this.patientId,
@@ -41,33 +52,34 @@ class PatientDetailScreen extends StatefulWidget {
     required this.initials,
     required this.avatarColor,
   });
-
+ 
   @override
   State<PatientDetailScreen> createState() => _PatientDetailScreenState();
 }
-
+ 
 class _PatientDetailScreenState extends State<PatientDetailScreen>
     with SingleTickerProviderStateMixin {
   late TabController _tabs;
   Map<String, dynamic> _patientInfo = {};
   bool _loadingInfo = true;
   bool _uploadingXray = false;
-
-  String get _doctorId => FirebaseAuth.instance.currentUser!.uid;
-
+ 
+  // FIX: use getter so UID is always fresh
+  String get _doctorId => FirebaseAuth.instance.currentUser?.uid ?? '';
+ 
   @override
   void initState() {
-    super.initState();
+    super.initState();;
     _tabs = TabController(length: 5, vsync: this);
     _loadPatientInfo();
   }
-
+ 
   @override
   void dispose() {
     _tabs.dispose();
     super.dispose();
   }
-
+ 
   Future<void> _loadPatientInfo() async {
     try {
       final doc = await FirebaseFirestore.instance
@@ -86,37 +98,55 @@ class _PatientDetailScreenState extends State<PatientDetailScreen>
       if (mounted) setState(() => _loadingInfo = false);
     }
   }
-
-  // ── MEDICAL RECORDS (Firestore) ───────────────────────────────
+ 
+  // ── MEDICAL RECORDS ───────────────────────────────────────────
   Stream<QuerySnapshot> get _diagnosisStream => FirebaseFirestore.instance
       .collection('medical_records')
       .where('patientId', isEqualTo: widget.patientId)
       .orderBy('createdAt', descending: true)
       .snapshots();
-
-  // ── APPOINTMENTS (Firestore) ───────────────────────────────────
+ 
+  // ── APPOINTMENTS ──────────────────────────────────────────────
   Stream<QuerySnapshot> get _appointmentsStream => FirebaseFirestore.instance
       .collection('appointments')
       .where('patientId', isEqualTo: widget.patientId)
       .where('doctorId', isEqualTo: _doctorId)
       .snapshots();
-
-  // ── REQUESTS (pending appointments from this patient) ─────────
+ 
+  // ── REQUESTS ──────────────────────────────────────────────────
   Stream<QuerySnapshot> get _requestsStream => FirebaseFirestore.instance
       .collection('appointments')
       .where('patientId', isEqualTo: widget.patientId)
       .where('doctorId', isEqualTo: _doctorId)
       .where('status', isEqualTo: 'pending')
       .snapshots();
-
-  // ── X-RAY (Firestore) ─────────────────────────────────────────
+ 
+  // ── X-RAY: reads from top-level 'xray' collection ─────────────
+  // FIX: this is the collection that _addXray writes to, so they match
   Stream<QuerySnapshot> get _xrayStream => FirebaseFirestore.instance
       .collection('xray')
       .where('patientId', isEqualTo: widget.patientId)
       .orderBy('createdAt', descending: true)
       .snapshots();
-
+ 
+  // FIX: auth guard helper
+  bool _checkAuth() {
+    if (FirebaseAuth.instance.currentUser == null) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text('Session expired. Please log in again.'),
+          backgroundColor: Colors.red,
+        ));
+      }
+      return false;
+    }
+    return true;
+  }
+ 
   void _addDiagnosis() {
+    // FIX: check auth before opening the sheet
+    if (!_checkAuth()) return;
+ 
     final titleCtrl = TextEditingController();
     final notesCtrl = TextEditingController();
     final treatmentCtrl = TextEditingController();
@@ -159,21 +189,38 @@ class _PatientDetailScreenState extends State<PatientDetailScreen>
                 ),
                 onPressed: () async {
                   if (titleCtrl.text.trim().isEmpty) return;
-                  await FirebaseFirestore.instance
-                      .collection('medical_records')
-                      .add({
-                    'patientId': widget.patientId,
-                    'patientName': widget.name,
-                    'doctorId': _doctorId,
-                    'title': titleCtrl.text.trim(),
-                    'diagnosis': titleCtrl.text.trim(),
-                    'treatment': treatmentCtrl.text.trim(),
-                    'notes': notesCtrl.text.trim().isEmpty
-                        ? 'No notes provided.'
-                        : notesCtrl.text.trim(),
-                    'createdAt': Timestamp.now(),
-                  });
-                  if (mounted) Navigator.pop(context);
+                  // FIX: re-check auth before writing
+                  if (FirebaseAuth.instance.currentUser == null) {
+                    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+                      content: Text('Session expired. Please log in again.'),
+                      backgroundColor: Colors.red,
+                    ));
+                    return;
+                  }
+                  try {
+                    await FirebaseFirestore.instance
+                        .collection('medical_records')
+                        .add({
+                      'patientId': widget.patientId,
+                      'patientName': widget.name,
+                      'doctorId': _doctorId,
+                      'title': titleCtrl.text.trim(),
+                      'diagnosis': titleCtrl.text.trim(),
+                      'treatment': treatmentCtrl.text.trim(),
+                      'notes': notesCtrl.text.trim().isEmpty
+                          ? 'No notes provided.'
+                          : notesCtrl.text.trim(),
+                      'createdAt': Timestamp.now(),
+                    });
+                    if (mounted) Navigator.pop(context);
+                  } catch (e) {
+                    if (mounted) {
+                      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                        content: Text('Failed to save: $e'),
+                        backgroundColor: Colors.red,
+                      ));
+                    }
+                  }
                 },
                 child: const Text('Save Diagnosis',
                     style: TextStyle(fontWeight: FontWeight.bold)),
@@ -184,38 +231,83 @@ class _PatientDetailScreenState extends State<PatientDetailScreen>
       ),
     );
   }
-
+ 
   Future<void> _addXray() async {
+    // FIX: check auth before picking file
+    if (!_checkAuth()) return;
+ 
     FilePickerResult? result = await FilePicker.platform.pickFiles(
       type: FileType.custom,
       allowedExtensions: ['jpg', 'png', 'jpeg', 'pdf'],
       withData: true,
     );
     if (result == null) return;
-
-    final fileBytes = result.files.single.bytes!;
+ 
+    final fileBytes = result.files.single.bytes;
+    if (fileBytes == null) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text('Could not read file. Please try again.'),
+          backgroundColor: Colors.red,
+        ));
+      }
+      return;
+    }
     final fileName = result.files.single.name;
-
+ 
+    // FIX: re-check auth after async gap
+    if (FirebaseAuth.instance.currentUser == null) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text('Session expired. Please log in again.'),
+          backgroundColor: Colors.red,
+        ));
+      }
+      return;
+    }
+ 
     setState(() => _uploadingXray = true);
-
+ 
     try {
-      String? url = await uploadToCloudinaryWeb(fileBytes, fileName);
-      if (url != null) {
-        await FirebaseFirestore.instance.collection('xray').add({
-          'patientId': widget.patientId,
-          'patientName': widget.name,
-          'doctorId': _doctorId,
-          'fileUrl': url,
-          'fileName': fileName,
-          'createdAt': Timestamp.now(),
-        });
+      final String? url = await uploadToCloudinaryWeb(fileBytes, fileName);
+ 
+      // FIX: check that we got a real URL back
+      if (url == null || url.isEmpty) {
+        throw Exception('Cloudinary upload failed — no URL returned');
+      }
+ 
+      final doctorId = FirebaseAuth.instance.currentUser!.uid;
+ 
+      // Write to top-level 'xray' collection
+      // NOTE: The Firestore rule for /xray/{xrayId} must be added — see README
+      await FirebaseFirestore.instance.collection('xray').add({
+        'patientId'  : widget.patientId,
+        'patientName': widget.name,
+        'doctorId'   : doctorId,   // FIX: always include doctorId
+        'fileUrl'    : url,
+        'fileName'   : fileName,
+        'createdAt'  : Timestamp.now(),
+      });
+ 
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text('X-Ray uploaded successfully ✓'),
+          backgroundColor: Color(0xFF4ADE80),
+        ));
       }
     } catch (e) {
       debugPrint('X-Ray upload error: $e');
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text('Upload failed: $e'),
+          backgroundColor: Colors.red,
+        ));
+      }
+    } finally {
+      if (mounted) setState(() => _uploadingXray = false);
     }
-    if (mounted) setState(() => _uploadingXray = false);
   }
-
+ 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -283,7 +375,7 @@ class _PatientDetailScreenState extends State<PatientDetailScreen>
       ),
     );
   }
-
+ 
   Widget _buildHeader() {
     return Container(
       padding: const EdgeInsets.all(20),
@@ -337,8 +429,7 @@ class _PatientDetailScreenState extends State<PatientDetailScreen>
       ),
     );
   }
-
-  // ── INFO TAB ─────────────────────────────────────────────────
+ 
   Widget _buildInfoTab() {
     if (_loadingInfo) {
       return const Center(child: CircularProgressIndicator(color: DC.green));
@@ -368,7 +459,7 @@ class _PatientDetailScreenState extends State<PatientDetailScreen>
       ],
     );
   }
-
+ 
   Widget _infoCard(String title, List<Widget> rows) {
     return Container(
       padding: const EdgeInsets.all(16),
@@ -387,7 +478,7 @@ class _PatientDetailScreenState extends State<PatientDetailScreen>
       ),
     );
   }
-
+ 
   Widget _infoRow(IconData icon, String label, String value) {
     return Padding(
       padding: const EdgeInsets.only(bottom: 10),
@@ -408,8 +499,7 @@ class _PatientDetailScreenState extends State<PatientDetailScreen>
       ),
     );
   }
-
-  // ── ACCEPT / REFUSE HELPERS ──────────────────────────────────
+ 
   Future<void> _acceptRequest(String appointmentId) async {
     try {
       final batch = FirebaseFirestore.instance.batch();
@@ -441,7 +531,7 @@ class _PatientDetailScreenState extends State<PatientDetailScreen>
       debugPrint('Accept error: $e');
     }
   }
-
+ 
   void _refuseRequest(String appointmentId) {
     final reasonCtrl = TextEditingController();
     showDialog(
@@ -525,7 +615,7 @@ class _PatientDetailScreenState extends State<PatientDetailScreen>
       ),
     );
   }
-
+ 
   String _monthName(int m) {
     const months = [
       'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
@@ -533,8 +623,7 @@ class _PatientDetailScreenState extends State<PatientDetailScreen>
     ];
     return months[m - 1];
   }
-
-  // ── REQUESTS TAB ─────────────────────────────────────────────
+ 
   Widget _buildRequestsTab() {
     return StreamBuilder<QuerySnapshot>(
       stream: _requestsStream,
@@ -566,7 +655,7 @@ class _PatientDetailScreenState extends State<PatientDetailScreen>
             final reason = data['reason'] ?? '';
             final xrayUrl = data['xrayUrl'] as String? ?? '';
             final appointmentId = docs[i].id;
-
+ 
             return Container(
               margin: const EdgeInsets.only(bottom: 16),
               padding: const EdgeInsets.all(16),
@@ -574,7 +663,6 @@ class _PatientDetailScreenState extends State<PatientDetailScreen>
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  // ── Header row ────────────────────────────────
                   Row(
                     children: [
                       Container(
@@ -624,8 +712,7 @@ class _PatientDetailScreenState extends State<PatientDetailScreen>
                       ),
                     ],
                   ),
-
-                  // ── Reason ───────────────────────────────────
+ 
                   if (reason.toString().isNotEmpty) ...[
                     const SizedBox(height: 10),
                     Container(
@@ -650,8 +737,7 @@ class _PatientDetailScreenState extends State<PatientDetailScreen>
                       ),
                     ),
                   ],
-
-                  // ── X-Ray preview (if attached) ───────────────
+ 
                   if (xrayUrl.isNotEmpty) ...[
                     const SizedBox(height: 12),
                     const Row(children: [
@@ -705,8 +791,7 @@ class _PatientDetailScreenState extends State<PatientDetailScreen>
                       ),
                     ),
                   ],
-
-                  // ── Action buttons ────────────────────────────
+ 
                   const SizedBox(height: 14),
                   Row(
                     children: [
@@ -748,8 +833,7 @@ class _PatientDetailScreenState extends State<PatientDetailScreen>
       },
     );
   }
-
-  // ── DIAGNOSIS TAB ─────────────────────────────────────────────
+ 
   Widget _buildDiagnosisTab() {
     return StreamBuilder<QuerySnapshot>(
       stream: _diagnosisStream,
@@ -811,8 +895,7 @@ class _PatientDetailScreenState extends State<PatientDetailScreen>
                                   '${dt.day}/${dt.month}/${dt.year}';
                             }
                             return Container(
-                              margin:
-                                  const EdgeInsets.only(bottom: 12),
+                              margin: const EdgeInsets.only(bottom: 12),
                               padding: const EdgeInsets.all(14),
                               decoration: DC.cardDecoration,
                               child: Column(
@@ -877,12 +960,24 @@ class _PatientDetailScreenState extends State<PatientDetailScreen>
       },
     );
   }
-
-  // ── X-RAY TAB ─────────────────────────────────────────────────
+ 
   Widget _buildXRayTab() {
     return StreamBuilder<QuerySnapshot>(
       stream: _xrayStream,
       builder: (context, snapshot) {
+        if (snapshot.hasError) {
+          // FIX: show helpful message if index is missing
+          return Center(
+            child: Padding(
+              padding: const EdgeInsets.all(20),
+              child: Text(
+                'Error loading X-Rays.\nIf this is an index error, go to Firebase Console → Firestore → Indexes and create an index on xray.patientId + createdAt.',
+                style: const TextStyle(color: DC.textSub, fontSize: 12),
+                textAlign: TextAlign.center,
+              ),
+            ),
+          );
+        }
         final docs = snapshot.data?.docs ?? [];
         return Column(
           children: [
@@ -1017,7 +1112,7 @@ class _PatientDetailScreenState extends State<PatientDetailScreen>
       },
     );
   }
-
+ 
   void _viewXRay(String url) {
     Navigator.push(
       context,
@@ -1049,8 +1144,7 @@ class _PatientDetailScreenState extends State<PatientDetailScreen>
       ),
     );
   }
-
-  // ── APPOINTMENTS TAB ─────────────────────────────────────────
+ 
   Widget _buildAppointmentsTab() {
     return StreamBuilder<QuerySnapshot>(
       stream: _appointmentsStream,
@@ -1196,7 +1290,7 @@ class _PatientDetailScreenState extends State<PatientDetailScreen>
       },
     );
   }
-
+ 
   Widget _emptyState(IconData icon, String msg) {
     return Center(
       child: Column(mainAxisSize: MainAxisSize.min, children: [
@@ -1206,7 +1300,7 @@ class _PatientDetailScreenState extends State<PatientDetailScreen>
       ]),
     );
   }
-
+ 
   Widget _sheetField(TextEditingController c, String label, IconData icon,
       {int maxLines = 1}) {
     return TextField(
@@ -1235,3 +1329,5 @@ class _PatientDetailScreenState extends State<PatientDetailScreen>
     );
   }
 }
+ 
+

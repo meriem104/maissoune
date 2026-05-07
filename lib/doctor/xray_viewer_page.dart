@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'doctor_colors.dart';
@@ -189,29 +190,7 @@ class _XRayHistory extends StatelessWidget {
                 ),
                 child: ClipRRect(
                   borderRadius: BorderRadius.circular(10),
-                  child: Image.network(
-                    url,
-                    width: double.infinity,
-                    height: 160,
-                    fit: BoxFit.cover,
-                    loadingBuilder: (ctx, child, prog) {
-                      if (prog == null) return child;
-                      return Container(
-                        height: 160,
-                        color: DC.surface,
-                        alignment: Alignment.center,
-                        child: const CircularProgressIndicator(
-                            color: DC.green),
-                      );
-                    },
-                    errorBuilder: (_, __, ___) => Container(
-                      height: 100,
-                      color: DC.surface,
-                      alignment: Alignment.center,
-                      child: const Icon(Icons.broken_image_rounded,
-                          color: Colors.grey),
-                    ),
-                  ),
+                  child: _buildXRayImage(url, height: 160, fit: BoxFit.cover),
                 ),
               ),
               if (note.isNotEmpty) ...[
@@ -245,6 +224,38 @@ class _XRayHistory extends StatelessWidget {
 // ─────────────────────────────────────────────────────────────────────────────
 // Fullscreen image viewer with pinch-to-zoom
 // ─────────────────────────────────────────────────────────────────────────────
+
+// Helper: renders base64 data: URIs or regular https:// URLs
+Widget _buildXRayImage(String imageData, {BoxFit fit = BoxFit.cover, double? height}) {
+  if (imageData.isEmpty) {
+    return Container(height: height, color: Colors.black12, alignment: Alignment.center,
+        child: const Icon(Icons.image_not_supported_rounded, color: Colors.grey, size: 36));
+  }
+  if (imageData.startsWith('data:')) {
+    final comma = imageData.indexOf(',');
+    final b64 = comma >= 0 ? imageData.substring(comma + 1) : imageData;
+    try {
+      final bytes = base64Decode(b64);
+      return Image.memory(bytes, width: double.infinity, height: height, fit: fit,
+          errorBuilder: (_, __, ___) => Container(height: height, color: Colors.black12,
+              alignment: Alignment.center,
+              child: const Icon(Icons.broken_image_rounded, color: Colors.grey, size: 36)));
+    } catch (_) {
+      return Container(height: height, color: Colors.black12, alignment: Alignment.center,
+          child: const Icon(Icons.broken_image_rounded, color: Colors.grey, size: 36));
+    }
+  }
+  return Image.network(imageData, width: double.infinity, height: height, fit: fit,
+      loadingBuilder: (ctx, child, prog) {
+        if (prog == null) return child;
+        return Container(height: height, alignment: Alignment.center,
+            child: CircularProgressIndicator(color: DC.green, strokeWidth: 2));
+      },
+      errorBuilder: (_, __, ___) => Container(height: height, color: Colors.black12,
+          alignment: Alignment.center,
+          child: const Icon(Icons.broken_image_rounded, color: Colors.grey, size: 36)));
+}
+
 class _FullscreenImagePage extends StatelessWidget {
   final String imageUrl;
   const _FullscreenImagePage({required this.imageUrl});
@@ -281,27 +292,7 @@ class _FullscreenImagePage extends StatelessWidget {
         minScale: 0.5,
         maxScale: 5.0,
         child: Center(
-          child: Image.network(
-            imageUrl,
-            fit: BoxFit.contain,
-            loadingBuilder: (ctx, child, prog) {
-              if (prog == null) return child;
-              return const Center(
-                  child: CircularProgressIndicator(color: Colors.white));
-            },
-            errorBuilder: (_, __, ___) => const Center(
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  Icon(Icons.broken_image_rounded,
-                      color: Colors.grey, size: 48),
-                  SizedBox(height: 8),
-                  Text('Failed to load image',
-                      style: TextStyle(color: Colors.grey)),
-                ],
-              ),
-            ),
-          ),
+          child: _buildXRayImage(imageUrl, fit: BoxFit.contain),
         ),
       ),
     );
